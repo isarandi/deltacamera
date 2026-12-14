@@ -702,16 +702,16 @@ class Camera:
         camera's image frame within a viewport of the given shape.
 
         The result has a centered principal point, square pixels and no
-        distortion. Its focal length is derived from this camera's angular
-        frame extents (requires ``image_shape``; a non-centered principal
-        point makes the extents asymmetric and the larger side of each axis
-        is used). Distortion coeffs are ignored, as in :meth:`get_fov`.
+        distortion. Its focal length accounts for the source frame's
+        principal point and skew. Distortion coefficients are ignored,
+        as in :meth:`get_fov`.
 
         Args:
             imshape: (height, width) of the target viewport.
             fit: 'contain' — the full source frame fits inside the viewport
                 (letterboxed/pillarboxed as needed); 'cover' — the viewport
                 is fully covered by the source frame (excess cropped).
+                Cover requires the principal point strictly inside the source frame.
 
         Returns:
             The reframed camera, with ``image_shape`` set to ``imshape``.
@@ -719,19 +719,25 @@ class Camera:
         if self.image_shape is None:
             raise ValueError('reframed() requires image_shape to be set.')
         h_s, w_s = self.image_shape[:2]
-        fx, fy = self.intrinsic_matrix[0, 0], self.intrinsic_matrix[1, 1]
-        cx, cy = self.intrinsic_matrix[0, 2], self.intrinsic_matrix[1, 2]
-        # Pixel centers are at integer coordinates, so the frame spans -0.5 .. size-0.5
-        # (the convention of intrinsics_from_fov, whose centered principal point is at
-        # (size-1)/2).
-        tan_h = max(cx + 0.5, w_s - 0.5 - cx) / fx
-        tan_v = max(cy + 0.5, h_s - 0.5 - cy) / fy
         h_t, w_t = imshape[:2]
-        f_candidates = (w_t / (2.0 * tan_h), h_t / (2.0 * tan_v))
+        src_half = np.array([w_s, h_s]) / 2
+        dst_half = np.array([w_t, h_t]) / 2
+        K = np.asarray(self.intrinsic_matrix, dtype=np.float64)
+        # Integer pixel centers put the frame edges at -0.5 and size - 0.5.
+        offset = src_half - 0.5 - K[:2, 2]
+        linear = K[:2, :2]
         if fit == 'contain':
-            f = min(f_candidates)
+            # Bound the source corners in normalized camera coordinates.
+            inv = np.linalg.inv(linear)
+            extent = np.abs(inv @ offset) + np.abs(inv) @ src_half
+            f = np.min(dst_half / extent)
         elif fit == 'cover':
-            f = max(f_candidates)
+            # The viewport projects around the source principal point. Its
+            # half-extents must fit between that point and the nearest edges.
+            margin = src_half - np.abs(offset)
+            if np.any(margin <= 0):
+                raise ValueError("Cover requires the principal point inside the source frame.")
+            f = np.max((np.abs(linear) @ dst_half) / margin)
         else:
             raise ValueError(f"Unknown fit '{fit}' (use 'contain' or 'cover').")
         intrinsics = np.array(
@@ -851,11 +857,12 @@ class Camera:
 
     def __hash__(self) -> int:
         """Hash based on all camera parameters for use as dict key."""
+        # Hash numerical values so that +0.0 and -0.0 agree, as in np.array_equal.
         return hash((
-            self.intrinsic_matrix.tobytes(),
-            self.R.tobytes(),
-            self.t.tobytes(),
-            self.world_up.tobytes(),
+            tuple(self.intrinsic_matrix.flat),
+            tuple(self.R.flat),
+            tuple(self.t.flat),
+            tuple(self.world_up.flat),
             self._distortion_model,
             self._image_shape,
         ))
@@ -1033,12 +1040,12 @@ class Camera:
         world_up = self.world_up
 
         new_z = unit_vec(target_world_point - self.t)
-        new_x = unit_vec(np.cross(new_z, world_up))
-        if not np.all(np.isfinite(new_x)):
-            # Looking along world_up, pick an arbitrary perpendicular frame
-            new_x = unit_vec(np.cross(new_z, np.array([1, 0, 0], dtype=np.float32)))
-            if not np.all(np.isfinite(new_x)):
-                new_x = unit_vec(np.cross(new_z, np.array([0, 1, 0], dtype=np.float32)))
+        new_x = np.cross(new_z, world_up)
+        if not np.any(new_x):
+            # At a pole, choose a perpendicular frame before normalizing.
+            axis = [1, 0, 0] if np.any(new_z[1:]) else [0, 1, 0]
+            new_x = np.cross(new_z, np.array(axis, dtype=np.float32))
+        new_x = unit_vec(new_x)
         new_y = np.cross(new_z, new_x)
 
         new_R = np.stack([new_x, new_y, new_z]).astype(np.float32)

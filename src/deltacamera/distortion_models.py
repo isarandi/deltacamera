@@ -33,7 +33,12 @@ class LensDistortionModel:
         object.__setattr__(self, "coeffs", arr)
 
     def __hash__(self) -> int:
-        return hash(self.coeffs.tobytes())
+        return hash((type(self), tuple(self.coeffs.flat)))
+
+    def __setstate__(self, state):
+        # Older pickle protocols restore NumPy arrays as writable.
+        self.__dict__.update(state)
+        self.coeffs.flags.writeable = False
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, LensDistortionModel):

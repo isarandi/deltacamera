@@ -3,7 +3,6 @@
 import numpy as np
 
 
-
 class TrackingCamera:
     """Causal PD-controller tracking camera.
 
@@ -55,23 +54,25 @@ class TrackingCamera:
         Args:
             target_world: world-space position to track, shape (3,).
             dt: time step in seconds. If None, assumed 1/30.
-            target_extent: world-space size of the target (e.g., person
-                height in mm). If provided, zoom adjusts to maintain
-                target_framing.
+            target_extent: height in the same units as target_world.
+                Zoom estimates the projected height at the target's depth
+                using the pinhole model.
 
         Returns:
-            Camera for this frame.
+            Camera for this frame. An unprojectable target leaves tracking unchanged.
         """
         if dt is None:
             dt = 1.0 / 30
         imshape = self._cam.image_shape or (1080, 1920)
         h, w = imshape[:2]
         half = np.array([w / 2.0, h / 2.0])
-        proj = self._cam.world_to_image(
-            np.asarray(target_world, np.float32).reshape(1, 3))[0]
-        error = (proj - half) / half
+        target_world = np.asarray(target_world, np.float32).reshape(3)
+        proj = self._cam.world_to_image(target_world)
+        if not np.all(np.isfinite(proj)):
+            return self._cam
+        error = (proj - (half - 0.5)) / half
         error_mag = np.linalg.norm(error)
-        if error_mag < self._dead_zone:
+        if error_mag <= self._dead_zone:
             error = np.zeros(2)
         else:
             error = error * (error_mag - self._dead_zone) / error_mag
@@ -80,24 +81,28 @@ class TrackingCamera:
         correction = self._stiffness * error + self._damping * d_error
         self._yaw_vel = self._inertia * self._yaw_vel + (1 - self._inertia) * correction[0]
         self._pitch_vel = self._inertia * self._pitch_vel + (1 - self._inertia) * correction[1]
+        # Image y increases downwards, while positive pitch looks up.
         self._cam = self._cam.rotated(
             yaw=float(self._yaw_vel * dt),
-            pitch=float(self._pitch_vel * dt))
+            pitch=-float(self._pitch_vel * dt))
         if target_extent is not None:
-            cam_pts = self._cam.world_to_camera(
-                np.asarray(target_world, np.float32).reshape(1, 3))[0]
-            depth = max(float(cam_pts[2]), 100.0)
-            fov_current = self._cam.get_fov(imshape)
-            apparent_frac = float(target_extent) / (
-                2 * depth * np.tan(np.radians(fov_current / 2)))
-            zoom_error = apparent_frac - self._target_framing
+            depth = float(self._cam.world_to_camera(target_world)[2])
+            if depth <= 0:
+                return self._cam
+            fx, fy = np.diagonal(self._cam.intrinsic_matrix[:2, :2])
+            apparent_frac = float(target_extent) * fy / (depth * h)
+            zoom_error = self._target_framing - apparent_frac
             self._zoom_vel = (self._zoom_inertia * self._zoom_vel
                               + (1 - self._zoom_inertia)
                               * self._zoom_stiffness * zoom_error)
-            zoom_factor = 1.0 + float(self._zoom_vel * dt)
-            new_fov = fov_current / max(zoom_factor, 0.5)
-            new_fov = np.clip(new_fov, self._min_fov, self._max_fov)
-            self._cam = self._cam.zoomed(fov_current / new_fov)
+            # Focal scaling divides tan(FOV / 2). Limit the wider axis, as in get_fov.
+            tan_half = max(w / (2 * fx), h / (2 * fy))
+            zoom_factor = np.clip(
+                1.0 + self._zoom_vel * dt,
+                tan_half / np.tan(np.deg2rad(self._max_fov / 2)),
+                tan_half / np.tan(np.deg2rad(self._min_fov / 2)),
+            )
+            self._cam = self._cam.zoomed(zoom_factor)
         return self._cam
 
     def step_multi(self, target_worlds, dt=None):

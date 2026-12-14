@@ -1,5 +1,7 @@
 """Tests for Camera class coordinate transforms."""
 
+import pickle
+
 import numpy as np
 import pytest
 
@@ -128,6 +130,24 @@ class TestCameraImageTransforms:
 
 class TestCameraProperties:
     """Test camera property methods."""
+
+    def test_signed_zero_in_camera_keys(self, simple_camera):
+        other = simple_camera.copy(t=[-0.0, 0, 0])
+        assert simple_camera == other
+        assert other in {simple_camera}
+
+    def test_signed_zero_in_distortion_keys(self, simple_camera):
+        a = deltacamera.BrownConradyEx([0.1, 0, 0, 0, 0])
+        b = deltacamera.BrownConradyEx([0.1, -0.0, 0, 0, 0])
+        assert a == b
+        assert simple_camera.copy(distortion_model=b) in {simple_camera.copy(distortion_model=a)}
+
+    @pytest.mark.parametrize('protocol', [4, 5])
+    def test_pickle_preserves_readonly_coefficients(self, simple_camera, protocol):
+        cam = simple_camera.copy(distortion_model=deltacamera.FisheyeKannalaBrandt([0] * 4))
+        restored = pickle.loads(pickle.dumps(cam, protocol=protocol))
+        assert restored == cam
+        assert not restored.distortion_model.coeffs.flags.writeable
 
     def test_has_distortion_false(self, simple_camera):
         """Camera without distortion coeffs should return False."""
@@ -662,6 +682,27 @@ class TestReframed:
         y_span = p[3, 1] - p[2, 1]
         assert x_span >= w - 1e-3 and y_span >= h - 1e-3
         assert np.isclose(x_span, w, atol=1e-2) or np.isclose(y_span, h, atol=1e-2)
+
+    @pytest.mark.parametrize('fit', ['contain', 'cover'])
+    @pytest.mark.parametrize('dx, dy, skew', [(100, 0, 0), (0, -80, 0), (-70, 30, 120)])
+    def test_off_center_frame(self, fit, dx, dy, skew):
+        src = deltacamera.Camera(
+            intrinsic_matrix=[[500, skew, 319.5 + dx], [0, 520, 239.5 + dy], [0, 0, 1]],
+            image_shape=(480, 640),
+        )
+        dst = src.reframed((480, 640), fit=fit)
+        # All four corners of the smaller frame must fit, touching at least one edge.
+        inner, outer = (src, dst) if fit == 'contain' else (dst, src)
+        corners = np.array([[0, 0], [640, 0], [640, 480], [0, 480]]) - 0.5
+        mapped = outer.camera_to_image(inner.image_to_camera(corners)) + 0.5
+        margins = np.minimum(mapped, [640, 480] - mapped)
+        assert margins.min() == pytest.approx(0, abs=1e-4)
+
+    @pytest.mark.parametrize('offset', [(320, 0), (0, -241)])
+    def test_cover_requires_principal_point_inside_frame(self, offset):
+        src = deltacamera.Camera.from_fov(60, (480, 640)).image_shifted(offset)
+        with pytest.raises(ValueError, match='principal point'):
+            src.reframed((480, 640), fit='cover')
 
     def test_keeps_pose_drops_distortion_sets_shape(self, positioned_camera):
         distortion = deltacamera.BrownConradyEx(np.array([0.1, -0.05, 0, 0, 0], np.float32))

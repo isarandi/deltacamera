@@ -15,7 +15,15 @@ def upright_rotation(position, target, world_up, prev_right=None):
         right: the computed right vector, for feeding back as prev_right.
     """
     fwd = np.asarray(target, np.float64) - np.asarray(position, np.float64)
-    fwd = fwd / (np.linalg.norm(fwd) + 1e-12)
+    return _upright_from_forward(fwd, world_up, prev_right)
+
+
+def _upright_from_forward(fwd, world_up, prev_right=None):
+    fwd = np.asarray(fwd, np.float64)
+    length = np.linalg.norm(fwd)
+    if length == 0:
+        raise ValueError("An upright rotation requires a nonzero viewing direction.")
+    fwd = fwd / length
     up = np.asarray(world_up, np.float64)
     right = np.cross(fwd, up)
     rn = np.linalg.norm(right)
@@ -24,8 +32,10 @@ def upright_rotation(position, target, world_up, prev_right=None):
         right = right - fwd * np.dot(right, fwd)
         rn = np.linalg.norm(right)
     if rn < 1e-8:
-        right = np.array([1.0, 0.0, 0.0])
-        rn = 1.0
+        # At a pole the right vector is arbitrary, but must be perpendicular to fwd.
+        axis = np.eye(3)[np.argmin(np.abs(fwd))]
+        right = axis - fwd * np.dot(axis, fwd)
+        rn = np.linalg.norm(right)
     right = right / rn
     down = np.cross(fwd, right)
     R = np.stack([right, down, fwd]).astype(np.float32)

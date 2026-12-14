@@ -3,6 +3,7 @@
 import numpy as np
 from scipy.ndimage import convolve1d
 
+from .orientation import _upright_from_forward
 
 
 def trapezoidal_kernel(ramp_frames, flat_frames):
@@ -53,7 +54,7 @@ def moving_average_1d(signal, kernel, weights=None):
 def smooth_cameras(cameras, kernel=None, ramp_frames=15, flat_frames=41):
     """Smooth a camera sequence by independently filtering each component.
 
-    Decomposes into position, look-at target point, focal lengths
+    Decomposes into position, viewing direction, focal lengths
     (log-space), and roll. Filters each, then reassembles. This avoids
     coupling artifacts between translation and rotation.
 
@@ -66,23 +67,28 @@ def smooth_cameras(cameras, kernel=None, ramp_frames=15, flat_frames=41):
         kernel = trapezoidal_kernel(ramp_frames, flat_frames)
     n = len(cameras)
     positions = np.stack([c.t for c in cameras])
-    targets = np.stack([c.t + c.R[2] * 100 for c in cameras])
+    directions = np.stack([c.R[2] for c in cameras])
     focals = np.stack([[c.intrinsic_matrix[0, 0], c.intrinsic_matrix[1, 1]]
                        for c in cameras])
-    rolls = np.array([c.get_pitch_roll()[1] for c in cameras])
+    # Measure roll in the same upright frame used for reconstruction. The
+    # absolute Euler roll assumes a fixed up axis, which can differ from world_up.
+    rolls = np.empty(n)
+    for i, cam in enumerate(cameras):
+        upright, _ = _upright_from_forward(directions[i], cam.world_up)
+        cos_roll, sin_roll = upright[:2] @ cam.R[0]
+        rolls[i] = np.arctan2(sin_roll, cos_roll)
     sm_pos = moving_average_1d(positions, kernel)
-    sm_tgt = moving_average_1d(targets, kernel)
+    sm_dir = moving_average_1d(directions, kernel)
     sm_foc = np.exp(moving_average_1d(np.log(focals), kernel))
-    sm_roll = moving_average_1d(rolls, kernel)
+    sm_roll = moving_average_1d(np.unwrap(rolls), kernel)
     out = []
-    for i in range(n):
-        cam = cameras[i].copy(optical_center=sm_pos[i].astype(np.float32))
-        cam = cam.turned_towards(
-            target_world_point=sm_tgt[i].astype(np.float32))
-        cam = cam.rotated(roll=-float(sm_roll[i]))
+    for i, cam in enumerate(cameras):
+        # Opposite directions can cancel exactly, leaving no preferred direction.
+        fwd = sm_dir[i] if np.linalg.norm(sm_dir[i]) > 1e-8 else directions[i]
+        upright, _ = _upright_from_forward(fwd, cam.world_up)
         K = cam.intrinsic_matrix.copy()
         K[0, 0] = float(sm_foc[i, 0])
         K[1, 1] = float(sm_foc[i, 1])
-        cam = cam.copy(intrinsic_matrix=K)
-        out.append(cam)
+        smoothed = cam.copy(optical_center=sm_pos[i], rot_world_to_cam=upright, intrinsic_matrix=K)
+        out.append(smoothed.rotated(roll=sm_roll[i]))
     return out
